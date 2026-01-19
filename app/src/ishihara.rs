@@ -5,6 +5,7 @@ use crate::point2d::Point2D;
 use image::{DynamicImage, Rgba, RgbaImage};
 use leptos::html::Div;
 use leptos::prelude::*;
+use num::pow::Pow;
 use rand::{Rng, RngCore};
 use rand::distr::uniform::Uniform;
 use rand::distr::Distribution;
@@ -14,6 +15,8 @@ use rusttype::{Font, Rect, Scale, point};
 use svg::Document;
 use svg::node::element::SVG;
 use thiserror::Error;
+use std::ops::Add;
+use std::ops::Sub;
 use std::{f64, fmt};
 use strum::EnumIter;
 use strum::EnumString;
@@ -27,13 +30,47 @@ enum IshiharaColor {
 }
 
 #[derive(Clone, Copy)]
-struct Circle {
-    center: Point2d,
+struct Circle<T> {
+    center: Point2D<T>,
     radius: f64,
     ishihara_color: Option<IshiharaColor>,
 }
 
-impl fmt::Display for Circle {
+impl<T> Circle<T>
+where
+    T:  Pow<u8, Output = T>
+        + Sub<T, Output = T>
+        + Add<T, Output = T>
+        + Into<f64>
+        + Copy {
+    pub fn intersect(&self, other: &Circle<T>) -> bool {
+        let dist = self.distance(other);
+
+        dist <= 0.0
+    }
+
+    pub fn distance(&self, other: &Circle<T>) -> f64 {
+        self.center.distance(&other.center) - self.radius - other.radius
+    }
+}
+
+pub fn get_bounding_circle<A: Into<f64> + Copy, B: Into<f64> + Copy>(a: &Circle<A>, b: &Circle<B>) -> Circle<f64> {
+    let r_a = a.radius;
+    let r_b = b.radius;
+    let a = Point2D { x: a.center.x.into(), y: a.center.y.into() };
+    let b = Point2D { x: b.center.x.into(), y: b.center.y.into() };
+
+    let ab = a - b;
+    let distance = ab.magnitude();
+    let ab_hat = ab / distance;
+
+    let center = (a + b + ab_hat * (r_a - r_b)) / 2.0;
+    let radius = (distance + r_a + r_b) / 2.0;
+
+    Circle { center, radius, ishihara_color: None }
+}
+
+impl<T: fmt::Display> fmt::Display for Circle<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}, {}", self.center, self.radius)
     }
@@ -158,7 +195,7 @@ pub enum Blindness {
     BlueYellow,
 }
 
-impl Circle {
+impl Circle<i32> {
     fn assign_colors(&mut self, image: &RgbaImage) {
         let pixel = image.get_pixel(self.center.x as u32, self.center.y as u32);
         if pixel.0 == [0, 0, 0, 0] {
@@ -271,6 +308,128 @@ pub fn generate_plate(text: &str, blindness: Blindness) -> Document {
     document
 }
 
+#[derive(Clone, Copy, Debug)]
+struct AABB {
+    pub min: Point2D<f64>,
+    pub max: Point2D<f64>
+}
+
+impl AABB {
+    pub fn intersect(&self, other: AABB) -> bool {
+        self.min.x < other.max.x && self.max.x > other.min.x &&
+           self.min.y < other.max.y && self.max.y > other.min.y
+    }
+
+    pub fn combine(&self, other: AABB) -> AABB {
+        let min = Point2D {
+            x: f64::min(self.min.x, other.min.x),
+            y: f64::min(self.min.y, other.min.y)
+        };
+        let max = Point2D {
+            x: f64::min(self.max.x, other.max.x),
+            y: f64::min(self.max.y, other.max.y)
+        };
+
+        AABB { min, max }
+    }
+
+    pub fn area(&self) -> f64 {
+        (self.max.x - self.min.x) * (self.max.y - self.min.y)
+    }
+}
+
+#[derive(Clone)]
+enum AABBTreeNode {
+    Branch {
+        bounds: AABB,
+        a: Box<AABBTreeNode>,
+        b: Box<AABBTreeNode>
+    },
+    Leaf {
+        bounds: AABB,
+        circle: Circle<f64>
+    },
+    Uninitialized
+}
+
+impl AABBTreeNode {
+    pub fn bounds(&self) -> AABB {
+        match self {
+            Self::Branch { bounds, .. } |
+            Self::Leaf { bounds, .. } => *bounds,
+            Self::Uninitialized => panic!("invalid state.")
+        }
+    }
+}
+
+impl From<Circle<f64>> for AABBTreeNode {
+    fn from(circle: Circle<f64>) -> Self {
+        let radius_square = Point2D { x: circle.radius, y: circle.radius };
+        let bounds = AABB {
+            min: circle.center - radius_square,
+            max: circle.center + radius_square
+        };
+
+        AABBTreeNode::Leaf { bounds, circle }
+    }
+}
+
+struct AABBTree {
+    root: Option<Box<AABBTreeNode>>
+}
+
+impl AABBTree {
+    pub fn new() -> AABBTree {
+        AABBTree { root: None }
+    }
+
+    fn cost(old_bounds: AABB, new_bounds: AABB) -> f64 {
+        new_bounds.area() - old_bounds.area()
+    }
+
+    fn insert_recursive(node: &mut AABBTreeNode, new_leaf: AABBTreeNode) {
+        let AABBTreeNode::Leaf { bounds: new_leaf_bounds, .. } = new_leaf else { panic!("new_leaf must be a leaf node.") };
+        match node {
+            AABBTreeNode::Branch { bounds, a, b } => {
+                let new_bounds_a = a.bounds().combine(new_leaf_bounds);
+                let new_bounds_b = b.bounds().combine(new_leaf_bounds);
+
+                if new_bounds_a.area() <= new_bounds_b.area() {
+                    Self::insert_recursive(a, new_leaf);
+                } else {
+                    Self::insert_recursive(b, new_leaf);
+                }
+
+                // Update bounds
+                *bounds = a.bounds().combine(b.bounds());
+            },
+            AABBTreeNode::Uninitialized => panic!("invalid state."),
+            leaf => {
+                let mut temp = AABBTreeNode::Branch { bounds: leaf.bounds().combine(new_leaf_bounds), a: Box::new(AABBTreeNode::Uninitialized), b: Box::new(new_leaf) };
+                std::mem::swap(leaf, &mut temp);
+
+                match leaf {
+                    AABBTreeNode::Branch { a, .. } => {
+                        *a = Box::new(temp);
+                    },
+                    _ => panic!()
+                }
+            }
+        }
+    }
+
+    pub fn insert<T: Into<f64>>(&mut self, circle: Circle<T>) {
+        let circle = Circle { center: Point2D { x: circle.center.x.into(), y: circle.center.y.into() }, radius: circle.radius, ishihara_color: circle.ishihara_color };
+
+        match &mut self.root {
+            None => self.root = Some(Box::new(circle.into())),
+            Some(value) => {
+                Self::insert_recursive(value, circle.into());
+            }
+        }
+    }
+}
+
 struct CircleGrid {
     width: u32,
     height: u32,
@@ -285,10 +444,10 @@ impl CircleGrid {
         CircleGrid { width, height, edge_bias, cells }
     }
 
-    fn fill(&mut self, point: Point2d, circle: Circle, max_distance: f64) {
+    fn fill(&mut self, point: Point2d, circle: Circle<i32>, max_distance: f64) {
         let Point2d { x, y } = point;
 
-        fn distance(this: &CircleGrid, x: i32, y: i32, circle: &Circle) -> f64 {
+        fn distance(this: &CircleGrid, x: i32, y: i32, circle: &Circle<i32>) -> f64 {
             // Distance from edge of circle, inside being negative.
             let distance = circle.center.distance(&Point2d { x, y }) - circle.radius;
 
@@ -308,7 +467,7 @@ impl CircleGrid {
             distance.min(edge_distance as f64 * this.edge_bias)
         }
 
-        fn inside(this: &CircleGrid, x: i32, y: i32, circle: &Circle, max_distance: &f64) -> bool {
+        fn inside(this: &CircleGrid, x: i32, y: i32, circle: &Circle<i32>, max_distance: &f64) -> bool {
             if x < 0 || y < 0 || x as u32 >= this.width || y as u32 >= this.height {
                 return false;
             }
@@ -318,7 +477,7 @@ impl CircleGrid {
             this.get((x, y)).is_none_or(|cell_distance| distance < cell_distance && distance <= *max_distance)
         }
 
-        fn set(this: &mut CircleGrid, x: i32, y: i32, circle: &Circle) {
+        fn set(this: &mut CircleGrid, x: i32, y: i32, circle: &Circle<i32>) {
             if x < 0 || y < 0 || x as u32 >= this.width || y as u32 >= this.height {
                 return;
             }
@@ -504,7 +663,7 @@ impl<'a> CircleGenerator<'a> {
         self
     }
 
-    fn generate(self) -> Vec<Circle> {
+    fn generate(self) -> Vec<Circle<i32>> {
         const MAX_MISSES: usize = 1000;
 
         assert!(self.max_radius >= self.min_radius, "max_radius must be >= than min_radius");
